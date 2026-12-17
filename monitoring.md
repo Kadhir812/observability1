@@ -1,418 +1,241 @@
 # Monitoring Setup: App VM and Monitoring VM
 
-How the App VM (`C:\applauncher`) and the Monitoring VM (`C:\monitoring`) are set
-up for monitoring, step by step, as it was actually done. Last updated: 2026-12-15.
+How to set up monitoring for the apps run by the App Launcher, on two Windows VMs.
+Last updated: 2026-12-17.
 
 ## Overview
 
-| | App VM (this machine) | Monitoring VM |
+| | App VM | Monitoring VM |
 |---|---|---|
-| Private IP | `10.0.2.4` | `10.0.3.4` |
-| Public IP | `40.81.234.106` | – |
+| Private IP (test setup) | `10.0.2.4` | `10.0.3.4` |
 | Runs | App Launcher, apps, nginx, Postgres | Prometheus, Grafana, monitoring agent |
-| Folder | `C:\applauncher` | `C:\monitoring` (the `monitoring_vm` folder) |
+| Folder | `C:\applauncher` | `C:\monitoring` |
 
-The **App Launcher** ([launcher/app_launcher.py](./launcher/app_launcher.py)) is the
-"Manager" for monitoring. There is no separate Manager service on the App VM.
-
-```text
-Browser ──80──> nginx ──> App Launcher :8090   (UI, start/stop apps, monitoring)
-                     └──> /<app>/ ──> app frontend :85xx ──> app backend :80xx
-
-Monitoring VM agent ──80────> nginx ──> App Launcher /api/scrape-targets   (which apps to scrape, no token)
-Prometheus          ──80xx──> app backend /metrics               (the metrics)
-App Launcher        ──9443──> Monitoring VM agent                (start/stop Prometheus, Grafana)
-App Launcher        ──3000──> Grafana API                        (push dashboards)
-```
-
-## Status
-
-| Item | State |
-|---|---|
-| App Launcher | Running on `8090`, opened at `http://40.81.234.106/` |
-| Monitoring agent | **online** |
-| Prometheus / Grafana | **running** |
-| Start after reboot (App VM) | Scheduled tasks `AppLauncher` and `nginx` (see step 11) |
-| Start after reboot (Monitoring VM) | Services `Grafana`, `obs-prometheus`, `obs-agent`, all Automatic (see step M4) |
-| Prometheus targets | `up` for running apps (TicketRush confirmed `up` on 2026-12-15) |
-
-## App VM: step by step
-
-### Step 1. One nginx config
-
-nginx uses only [nginx.conf](./nginx.conf) in the root, for the launcher and all
-apps. The unused per-app templates (`apps\*\nginx.conf`) were deleted.
+The **App Launcher** is the "Manager": it knows which apps exist and which
+dashboard belongs to each one. The Monitoring VM **pulls** everything from it.
+Nothing on the App VM writes to Prometheus or Grafana.
 
 ```text
-http://<VM-IP>/            -> App Launcher (127.0.0.1:8090)
-http://<VM-IP>/<app>/      -> that app's frontend (127.0.0.1:85xx)
+Monitoring VM                                              App VM
+-------------                                              ------
+obs-agent   ── every 15 s ── :80 ──> nginx ──> App Launcher  GET /api/scrape-targets
+   │                                                         (targets + dashboards, no token)
+   ├─> runtime\prometheus-app-targets.json ──> Prometheus
+   └─> runtime\grafana-dashboards\<app>.json ──> Grafana
+
+Prometheus  ── every 5 s ─── :80 ──> nginx ──> /<app>/metrics
+
+App Launcher ── :9443 (AGENT_TOKEN) ──> obs-agent   (status, start/stop Prometheus and Grafana)
+Browser      ── :3000 ──> Grafana                   (the launcher's "Dashboard" links)
 ```
 
-nginx listens on `0.0.0.0:80` with `server_name _`, so it answers on both the
-private and the public IP. Windows Firewall already allows `nginx.exe`.
+| Direction | Port | Used for | Token |
+|---|---|---|---|
+| Monitoring VM → App VM | `80` | Poll `/api/scrape-targets`, scrape `/<app>/metrics` | None |
+| App VM → Monitoring VM | `9443` | Launcher calls the agent (`/services`) | `AGENT_TOKEN` |
+| Users → Monitoring VM | `3000` | Open Grafana | Grafana login |
 
-### Step 2. Azure NSG: HTTP 80 (public access)
+### What one poll does
 
-Already present. Lets users open `http://40.81.234.106/`.
+`GET /api/scrape-targets` returns one entry per app that has `"prometheus": true` in
+`config.json`:
 
-| Field | Value |
+```json
+{
+  "targets": ["10.0.2.4:wallet"],
+  "labels": {"app_id": "wallet", "app_name": "Wallet", "app_path": "/wallet", "__metrics_path__": "/metrics"},
+  "grafana-dashboard": { ...contents of the app's dashboard JSON, or null... }
+}
+```
+
+The agent turns that into:
+
+| From the launcher | On the Monitoring VM |
 |---|---|
-| Source | Any |
-| Source port ranges | `*` |
-| Destination | Any |
-| Service | HTTP |
-| Destination port ranges | `80` |
-| Protocol | TCP |
-| Action | Allow |
+| `"10.0.2.4:wallet"` (`host:view_name`) | Prometheus scrapes `http://10.0.2.4:80/wallet/metrics` |
+| `app_id` | Prometheus label `job="wallet"`; dashboard uid `wallet` (URL `/d/wallet`); hidden dashboard variable `$job = wallet` |
+| `grafana-dashboard` | `runtime\grafana-dashboards\wallet.json`, loaded by Grafana into the **Applications** folder |
+| `grafana-dashboard: null` | Metrics only, no dashboard |
+| App removed, or `prometheus` not `true` | Its target and dashboard are removed |
 
-### Step 3. App Launcher rebuilt with monitoring
+A change on the App VM reaches Prometheus within ~20 s and Grafana within ~25 s.
 
-The old launcher (`app_lanucher.py`) was missing from disk. It was rebuilt as one
-file, [launcher/app_launcher.py](./launcher/app_launcher.py), with the old
-`process_manager.py` merged in. Sections:
+## App VM: what monitoring needs
 
-1. **Settings and config.json:** reads the app list from [config.json](./config.json).
-2. **Processes:** starts and stops each app's frontend and backend.
-3. **Grafana dashboards:** every 10 seconds, pushes new or changed `apps\<app>\dashboard.json` to Grafana.
-4. **API, status and applications:** `/api/status`, `/api/applications`, `/api/applications/<app>/start` and `/stop`.
-5. **API, monitoring:**
-   - `GET /api/scrape-targets`: polled by the agent every 15 s through nginx on port 80. Open, no token.
-   - `GET /api/monitoring`: agent, Prometheus and Grafana state.
-   - `POST /api/monitoring/<prometheus|grafana>/<start|stop>`.
-   - `POST /api/dashboards/sync`: push pending dashboards now.
-6. **UI:** serves `launcher\dist`. App cards have **Dashboard** links, and there is a **Monitoring** section.
+These are the only monitoring-related requirements on the App VM.
 
-Run it by hand (from `C:\applauncher`):
+1. **nginx on port 80** serves the launcher at `/` and each app at `/<view_name>/`.
+   `http://<APP_VM_HOST>/<view_name>/metrics` must return Prometheus text
+   (lines starting with `# HELP` / `# TYPE`), not HTML or a 404.
+2. **`config.json`**: each app to monitor has `"prometheus": true`. `view_name`
+   (defaults to the app id) is used for the URL path and the dashboard file name.
+3. **Dashboard file** per app (`<view_name>.json` in the launcher's Grafana folder):
+   - every query filters with `job="$job"` (the agent defines `$job`)
+   - Prometheus data source uid `workspace-prometheus`
+   - keep `view_name` equal to the app id, so the launcher's **Dashboard** link
+     (`http://<MONITORING_VM_HOST>:3000/d/<app_id>`) matches the dashboard uid
+4. **`APP_VM_HOST`** in the App VM `.env` is the address Prometheus scrapes: use the
+   address the Monitoring VM can reach (private IP if both VMs share a network).
+5. **`AGENT_TOKEN`** in the App VM `.env` is the same value as on the Monitoring VM.
+6. **The launcher must not push dashboards to Grafana.** Grafana loads them from the
+   agent's files and rejects API saves with `400 Cannot save provisioned dashboard`;
+   a launcher that still pushes shows *"Dashboard upload failed (400)"* on every
+   app card. Remove the push loop, `POST /api/dashboards/sync` and the warning.
+   `GRAFANA_TOKEN` is then no longer needed on the App VM.
+
+### Azure NSG and Windows Firewall (App VM)
+
+Allow **TCP 80 from the Monitoring VM**. If port 80 is already open to everyone for
+users, nothing more is needed. Ports `8090` and `8001-8025` no longer need to be
+reachable from the Monitoring VM.
+
+`/api/scrape-targets` has no token. If the launcher is on a public IP, limit that
+path to the Monitoring VM's IP in nginx, for example:
+
+```nginx
+location = /api/scrape-targets {
+    allow 10.0.3.4;
+    deny all;
+    proxy_pass http://127.0.0.1:8090;
+}
+```
+
+## Monitoring VM: step by step
+
+All commands run in `C:\monitoring`. The Windows services point at this folder, so
+do not move it after setup.
+
+### Step 1. Install the tools
+
+| Tool | Default location (set in `.env`) |
+|---|---|
+| Python 3.12+ with the `py` launcher, on PATH | python.org installer |
+| NSSM 2.24 | `C:\nssm-2.24\win64\nssm.exe` |
+| Prometheus 3.x (`windows-amd64` zip) | `C:\prometheus-3.17.0.windows-amd64` |
+| Grafana OSS (Windows installer) | `C:\Program Files\GrafanaLabs\grafana`, service `Grafana` |
+
+The `python.exe` in `WindowsApps` is only the Microsoft Store shortcut. Open a new
+PowerShell after installing Python.
+
+Why NSSM: `prometheus.exe` and `uvicorn` are console programs and cannot run as
+Windows services on their own. NSSM wraps them, starts them at boot, restarts them if
+they crash and writes their output to `runtime\logs`. Grafana's installer creates its
+own service.
+
+### Step 2. Copy the files
+
+Copy the repository to `C:\monitoring`:
+
+```text
+agent\main.py              the agent
+common\env.py              reads .env
+infra\prometheus.yml       Prometheus config template
+infra\grafana-datasource.yaml   Grafana data source (uid workspace-prometheus)
+infra\grafana-dashboards.yaml   Grafana dashboard provider (runtime\grafana-dashboards)
+infra\grafana-custom.ini   Grafana listen address and port
+scripts\setup.py           installs everything
+requirements.txt
+.env.example
+```
+
+### Step 3. Create `.env`
 
 ```powershell
-.venv\Scripts\python launcher\app_launcher.py
+Copy-Item .env.example .env
 ```
 
-After changing the UI in `launcher\src`, rebuild it with `npm run build` in `launcher`.
+Edit `C:\monitoring\.env`:
 
-### Step 4. `.env` settings
+| Key | Example | Meaning |
+|---|---|---|
+| `APP_VM_HOST` | `10.0.2.4` | App VM address (used when `MANAGER_URL` is not set) |
+| `MANAGER_PORT` | `80` | nginx port on the App VM |
+| `MANAGER_URL` | `http://20.41.220.186/AppLauncher` | Optional. Set when the launcher is behind a path; replaces `APP_VM_HOST`/`MANAGER_PORT` for polling |
+| `APP_HTTP_PORT` | `80` | Optional. nginx port used to scrape `/<app>/metrics` |
+| `AGENT_PORT` | `9443` | Agent port |
+| `AGENT_BIND_HOST` | `0.0.0.0` | Agent listen address |
+| `PROMETHEUS_PORT` | `9090` | Prometheus (listens on `127.0.0.1` only) |
+| `GRAFANA_PORT` | `3000` | Grafana |
+| `NSSM_EXE` | `C:/nssm-2.24/win64/nssm.exe` | |
+| `PROMETHEUS_HOME` | `C:/prometheus-3.17.0.windows-amd64` | |
+| `PROMETHEUS_DATA_DIR` | `C:/monitoring/prom-data` | Prometheus data (kept 30 days; `PROMETHEUS_RETENTION` to change) |
+| `GRAFANA_HOME` | `C:/Program Files/GrafanaLabs/grafana` | |
+| `PROMETHEUS_SERVICE` | `obs-prometheus` | Service name |
+| `GRAFANA_SERVICE` | `Grafana` | Service name |
+| `AGENT_TOKEN` | *(secret)* | **Same value as in the App VM `.env`** |
 
-```ini
-APP_VM_HOST=10.0.2.4
-MONITORING_VM_HOST=10.0.3.4
-MANAGER_PORT=8090        # the App Launcher listens here (nginx on 80 proxies to it)
+- Use forward slashes in paths.
+- The agent polls `MANAGER_URL/api/scrape-targets` if `MANAGER_URL` is set,
+  otherwise `http://APP_VM_HOST:MANAGER_PORT/api/scrape-targets`.
+- `AGENT_TOKEN` is used only when the launcher calls the agent. If it differs between
+  the VMs, the launcher shows **agent: offline**. Polling does not use it.
+- `.env` holds a secret and is not committed (`.gitignore`).
+
+### Step 4. Python venv
+
+```powershell
+py -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
-`MANAGER_TOKEN`, `AGENT_TOKEN` and `POSTGRES_APP_PASSWORD` were already
-generated. Do **not** run `scripts\generate_tokens.py` again. `.env` is a
-secret: keep it on the two VMs only.
-
-### Step 5. Azure NSG rule: 8090 from the Monitoring VM
-
-The agent asks the App Launcher which apps to monitor, every 15 seconds.
-
-**App VM → Networking → Create port rule → Inbound port rule**
-
-| Field | Value |
-|---|---|
-| Source | IP Addresses |
-| Source IP addresses/CIDR ranges | `10.0.3.4/32` |
-| Source port ranges | `*` |
-| Destination | IP Addresses |
-| Destination IP addresses/CIDR ranges | `10.0.2.4/32` |
-| Service | Custom |
-| Destination port ranges | `8090` |
-| Protocol | TCP |
-| Action | Allow |
-| Priority | `300` |
-| Name | `Allow-Launcher-8090-From-MonitoringVM` |
-
-### Step 6. Azure NSG rule: 8001-8025 from the Monitoring VM
-
-Prometheus reads each app backend's `/metrics` directly on its backend port.
-The range `8001-8025` is reserved for app backends, so new apps need no new rule.
-
-| Field | Value |
-|---|---|
-| Source | IP Addresses |
-| Source IP addresses/CIDR ranges | `10.0.3.4/32` |
-| Source port ranges | `*` |
-| Destination | IP Addresses |
-| Destination IP addresses/CIDR ranges | `10.0.2.4/32` |
-| Service | Custom |
-| Destination port ranges | `8001-8025` |
-| Protocol | TCP |
-| Action | Allow |
-| Priority | `310` |
-| Name | `Allow-Metrics-8001-8025-From-MonitoringVM` |
-
-### Step 7 (optional). Azure NSG rule: deny everyone else
-
-Azure's default `AllowVnetInBound` rule lets every VM in the virtual network in.
-This rule limits `8090` and `8001-8025` to the Monitoring VM only. It must have a
-higher priority number than the allow rules.
-
-| Field | Value |
-|---|---|
-| Source | Any |
-| Source port ranges | `*` |
-| Destination | Any |
-| Service | Custom |
-| Destination port ranges | `8090,8001-8025` |
-| Protocol | TCP |
-| Action | **Deny** |
-| Priority | `400` |
-| Name | `Deny-Launcher-Metrics-Others` |
-
-Users are not affected: they use port `80`.
-
-Notes:
-- Use the Monitoring VM's own IP with `/32` (exactly one machine), not the
-  virtual network range `10.0.0.0/16`.
-- **Inbound** means traffic arriving at this VM. Outbound traffic from the App VM
-  (to `9443` and `3000` on the Monitoring VM) is allowed by Azure by default.
-
-### Step 8. Windows Firewall rules
-
-Azure NSG and Windows Firewall are separate. Both must allow the traffic.
-
-| Name | Direction | Protocol | Local port | Remote IP | Profile |
-|---|---|---|---|---|---|
-| `launcher-from-monitoring` | Inbound | TCP | `8090` | `10.0.3.4` | Any |
-| `metrics-from-monitoring` | Inbound | TCP | `8001-8025` | `10.0.3.4` | Any |
+### Step 5. Run setup
 
 From **Administrator PowerShell**:
 
 ```powershell
-netsh advfirewall firewall add rule name="launcher-from-monitoring" dir=in action=allow protocol=TCP localport=8090 remoteip=10.0.3.4
-netsh advfirewall firewall add rule name="metrics-from-monitoring" dir=in action=allow protocol=TCP localport=8001-8025 remoteip=10.0.3.4
+.venv\Scripts\python scripts\setup.py
 ```
 
-Or in `wf.msc`: **Inbound Rules → New Rule → Port → TCP, port → Allow → all
-profiles → name**, then **Properties → Scope → Remote IP address → These IP
-addresses → `10.0.3.4`**.
-
-### Step 9. App backends listen on `0.0.0.0`
-
-The backends were bound to `127.0.0.1`, so Prometheus could not reach them (the
-target timed out). Each `apps\<app>\backend\main.py` now ends with:
-
-```python
-uvicorn.run(app, host=os.environ.get("APP_BIND_HOST", "0.0.0.0"), port=...)
-```
-
-Access stays limited to `10.0.3.4` by steps 6-8.
-
-### Step 10. Grafana token
-
-The launcher needs `GRAFANA_TOKEN` to push dashboards. It was created from the
-App VM:
-
-- Grafana service account **`app-launcher`**, role **Editor**
-- Token saved as `GRAFANA_TOKEN` in `C:\applauncher\.env`
-- `GRAFANA_ADMIN_PASSWORD` in `.env` updated to Grafana's real admin password
-  (the default `admin` had been changed)
-
-Without the token, each app card shows *"GRAFANA_TOKEN is empty in .env…"*.
-Restart the launcher after changing `.env`: it reads `.env` only at startup.
-
-### Step 11. Start after reboot
-
-[auto-boot.ps1](./auto-boot.ps1) registers two scheduled tasks (run as SYSTEM, at startup):
-
-| Task | Runs |
-|---|---|
-| `AppLauncher` | `C:\applauncher\.venv\Scripts\python.exe C:\applauncher\launcher\app_launcher.py` |
-| `nginx` | `C:\nginx-1.31.11\nginx.exe -p C:/nginx-1.31.11/ -c C:/applauncher/nginx.conf` |
-
-To re-register, run `auto-boot.ps1` from Administrator PowerShell. The apps
-themselves are **not** started at boot: start them from the launcher.
-
-## Port reference (App VM)
-
-| Port | What | Reachable from |
-|---:|---|---|
-| `80` | nginx | Anyone (Azure rule, step 2) |
-| `8090` | App Launcher | This VM (nginx) and the Monitoring VM (steps 5-8) |
-| `8001-8025` | App backends and `/metrics` | This VM and the Monitoring VM (steps 6-8) |
-| `8501-8525` | App frontends (`vite preview`) | This VM only (nginx) |
-| `5432` | Postgres | This VM only |
-
-
-## Monitoring VM: step by step
-
-The Monitoring VM (`10.0.3.4`, hostname `app2vm`) runs from `C:\monitoring`
-(the `monitoring_vm` folder). The Windows services point at this path, so do not
-move it.
-
-### Step M1. Install the tools
-
-| Tool | Installed at |
-|---|---|
-| Python 3.15 (3.12+ needed), with the `py` launcher, added to PATH | python.org installer |
-| NSSM 2.24 | `C:\nssm-2.24\win64\nssm.exe` |
-| Prometheus 3.17.0 (`windows-amd64`) | `C:\prometheus-3.17.0.windows-amd64` |
-| Grafana OSS 13.4.0 | `C:\Program Files\GrafanaLabs\grafana` (Windows service `Grafana`) |
-
-The `python.exe` in `WindowsApps` is only the Microsoft Store shortcut, not a
-real Python. Open a new PowerShell after installing Python.
-
-### Step M2. `.env`
-
-`C:\monitoring\.env` holds the App VM's values, with the install folders changed to
-match this machine:
-
-```ini
-APP_VM_HOST=10.0.2.4
-MONITORING_VM_HOST=10.0.3.4
-MANAGER_PORT=80          # the agent polls the launcher through the App VM's nginx
-AGENT_PORT=9443
-PROMETHEUS_PORT=9090
-GRAFANA_PORT=3000
-AGENT_BIND_HOST=0.0.0.0
-
-NSSM_EXE=C:/nssm-2.24/win64/nssm.exe
-PROMETHEUS_HOME=C:/prometheus-3.17.0.windows-amd64
-PROMETHEUS_DATA_DIR=C:/monitoring/prom-data
-GRAFANA_HOME=C:/Program Files/GrafanaLabs/grafana
-
-PROMETHEUS_SERVICE=obs-prometheus
-GRAFANA_SERVICE=Grafana
-
-GRAFANA_ADMIN_USER=admin
-GRAFANA_ADMIN_PASSWORD=<real Grafana admin password>
-AGENT_TOKEN=<same as the App VM>
-```
-
-- `AGENT_TOKEN` **must** be the same on both VMs. If it differs, the launcher
-  cannot call the agent (`/services`) and shows **agent: offline**. Polling
-  `/api/scrape-targets` does not use a token.
-- `MANAGER_PORT` is `80` here (nginx on the App VM), not the launcher's own `8090`.
-- `GRAFANA_ADMIN_PASSWORD` must be Grafana's real admin password. The default
-  `admin` / `admin` had been changed at the first login.
-- Use forward slashes in paths.
-
-### Step M3. Python venv
-
-From `C:\monitoring`:
-
-```powershell
-py -m venv .venv
-.venv\Scripts\pip install -r requirements.txt     # fastapi, uvicorn, httpx
-```
-
-### Step M4. Run setup
-
-From **Administrator PowerShell** in `C:\monitoring`:
-
-```powershell
-.venv\Scripts\python scripts\setup.py monitoring
-```
-
-It does the following, in order:
-
-| # | Action | Result |
+| # | What it does | Result |
 |---|---|---|
-| 1 | Renders `infra\prometheus.yml` | `runtime\prometheus.yml` and an empty `runtime\prometheus-app-targets.json` |
-| 2 | Renders `infra\grafana-datasource.yaml` | `<GRAFANA_HOME>\conf\provisioning\datasources\obs-prometheus.yaml` (data source `Workspace Prometheus` → `http://127.0.0.1:9090`) |
-| 3 | Renders `infra\grafana-custom.ini` | `<GRAFANA_HOME>\conf\custom.ini` (`http_addr = 0.0.0.0`, port `3000`). The first original is kept as `custom.ini.original` |
-| 4 | Installs Prometheus with NSSM | Service `obs-prometheus`, automatic start, listens on `127.0.0.1:9090`, data in `C:\monitoring\prom-data`, retention `30d` |
-| 5 | Sets Grafana to automatic and restarts it | Service `Grafana` |
-| 6 | Creates a Grafana service account `obs-manager` (Editor) and a token | Saved as `GRAFANA_TOKEN` in `C:\monitoring\.env` |
-| 7 | Installs the agent with NSSM | Service `obs-agent`, automatic start, `uvicorn agent.main:app` on `0.0.0.0:9443` |
-| 8 | Adds the Windows Firewall rules | See step M6 |
+| 1 | Checks `.env` | Stops with a list of missing keys |
+| 2 | Renders `infra\prometheus.yml` | `runtime\prometheus.yml`; `runtime\prometheus-app-targets.json` (empty, only if missing) |
+| 3 | Renders `infra\grafana-datasource.yaml` | `<GRAFANA_HOME>\conf\provisioning\datasources\obs-prometheus.yaml` |
+| 4 | Renders `infra\grafana-dashboards.yaml` | `<GRAFANA_HOME>\conf\provisioning\dashboards\obs-apps.yaml` → folder `runtime\grafana-dashboards` |
+| 5 | Renders `infra\grafana-custom.ini` | `<GRAFANA_HOME>\conf\custom.ini` (first original kept as `custom.ini.original`) |
+| 6 | Installs Prometheus with NSSM | Service `obs-prometheus`, automatic, `127.0.0.1:9090`; waits until ready |
+| 7 | Sets Grafana to automatic and restarts it | Loads the provisioning; waits until ready |
+| 8 | Installs the agent with NSSM | Service `obs-agent`, automatic, `0.0.0.0:9443`; waits until ready |
 
-**Known issue:** step 4 can fail with
-`obs-prometheus: Unexpected status SERVICE_START_PENDING in response to START control`.
-Prometheus is only slow to start: it comes up a few seconds later
-(`http://127.0.0.1:9090/-/ready` returns `Prometheus Server is Ready.`).
-The script stops at that point, so steps 5-8 must still be run. Running the whole
-script again is safe, but it reinstalls Prometheus and can hit the same error. This happened on the first run here, and
-steps 5-8 were run separately afterwards.
+Running it again is safe: it reinstalls `obs-prometheus` and `obs-agent` and restarts
+Grafana. Prometheus data is kept. Monitoring is down for about a minute.
 
-The App VM uses its **own** Grafana token (service account `app-launcher`, App VM
-step 10). The `obs-manager` token in `C:\monitoring\.env` is not used by the
-agent. Either token works for the launcher.
+`setup.py` does **not** create firewall rules. Do step 6.
 
-### Step M5. Azure NSG rules on the Monitoring VM
+### Step 6. Network rules (Monitoring VM)
 
-**Monitoring VM → Networking → Create port rule → Inbound port rule**
+Inbound rules, in the Azure NSG **and** Windows Firewall (both must allow it):
 
-**Rule 1: agent `9443` from the App VM.** The App Launcher uses it to read service state and start/stop Prometheus and Grafana.
+| Port | From | Why |
+|---|---|---|
+| `9443` | App VM only | Launcher calls the agent |
+| `3000` | Users who open Grafana (and the App VM if needed) | Grafana |
+| `9090` | Nobody | Prometheus listens on `127.0.0.1` only |
 
-| Field | Value |
-|---|---|
-| Source | IP Addresses |
-| Source IP addresses/CIDR ranges | `10.0.2.4/32` |
-| Source port ranges | `*` |
-| Destination | IP Addresses |
-| Destination IP addresses/CIDR ranges | `10.0.3.4/32` |
-| Service | Custom |
-| Destination port ranges | `9443` |
-| Protocol | TCP |
-| Action | Allow |
-| Priority | `300` |
-| Name | `Allow-Agent-9443-From-AppVM` |
-
-**Rule 2: Grafana `3000` from the App VM.** The App Launcher uses it to push dashboards through the Grafana API.
-
-| Field | Value |
-|---|---|
-| Source | IP Addresses |
-| Source IP addresses/CIDR ranges | `10.0.2.4/32` |
-| Source port ranges | `*` |
-| Destination | IP Addresses |
-| Destination IP addresses/CIDR ranges | `10.0.3.4/32` |
-| Service | Custom |
-| Destination port ranges | `3000` |
-| Protocol | TCP |
-| Action | Allow |
-| Priority | `310` |
-| Name | `Allow-Grafana-3000-From-AppVM` |
-
-**Rule 3 (optional): deny everyone else.** Azure's `AllowVnetInBound` rule would otherwise let every VM in the virtual network reach these ports.
-
-| Field | Value |
-|---|---|
-| Source | Any |
-| Source port ranges | `*` |
-| Destination | Any |
-| Service | Custom |
-| Destination port ranges | `9443,3000` (only `9443` if users open Grafana in a browser from other machines) |
-| Protocol | TCP |
-| Action | **Deny** |
-| Priority | `400` |
-| Name | `Deny-Agent-Grafana-Others` |
-
-Same rules with the Azure CLI (`<RG>` = resource group, `<NSG>` = the Monitoring VM's NSG):
-
-```bash
-az network nsg rule create -g <RG> --nsg-name <NSG> -n Allow-Agent-9443-From-AppVM --priority 300 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes 10.0.2.4/32 --source-port-ranges '*' --destination-address-prefixes 10.0.3.4/32 --destination-port-ranges 9443
-az network nsg rule create -g <RG> --nsg-name <NSG> -n Allow-Grafana-3000-From-AppVM --priority 310 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes 10.0.2.4/32 --source-port-ranges '*' --destination-address-prefixes 10.0.3.4/32 --destination-port-ranges 3000
-az network nsg rule create -g <RG> --nsg-name <NSG> -n Deny-Agent-Grafana-Others --priority 400 --direction Inbound --access Deny --protocol Tcp --source-address-prefixes '*' --source-port-ranges '*' --destination-address-prefixes '*' --destination-port-ranges 9443 3000
-```
-
-No rule for Prometheus `9090`: it listens on `127.0.0.1` only and must not be
-exposed. Outbound traffic from the Monitoring VM (to `8090` and `8001-8025` on the
-App VM) is allowed by Azure by default.
-
-### Step M6. Windows Firewall rules (added by setup)
-
-| Name | Direction | Protocol | Local port | Remote IP | Profile |
-|---|---|---|---|---|---|
-| `obs-agent` | Inbound | TCP | `9443` | `10.0.2.4` | Any |
-| `obs-grafana` | Inbound | TCP | `3000` | Any | Any |
-
-`obs-grafana` allows any source, so the Azure NSG (step M5) is what limits
-Grafana. To add the rules by hand, from Administrator PowerShell:
+Windows Firewall, from Administrator PowerShell:
 
 ```powershell
-netsh advfirewall firewall add rule name="obs-agent" dir=in action=allow protocol=TCP localport=9443 remoteip=10.0.2.4
+netsh advfirewall firewall add rule name="obs-agent"   dir=in action=allow protocol=TCP localport=9443 remoteip=10.0.2.4
 netsh advfirewall firewall add rule name="obs-grafana" dir=in action=allow protocol=TCP localport=3000 remoteip=any
 ```
 
-### Step M7. Check
+Azure NSG (`<RG>` = resource group, `<NSG>` = the Monitoring VM's NSG):
+
+```bash
+az network nsg rule create -g <RG> --nsg-name <NSG> -n Allow-Agent-9443-From-AppVM --priority 300 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes 10.0.2.4/32 --source-port-ranges '*' --destination-address-prefixes 10.0.3.4/32 --destination-port-ranges 9443
+az network nsg rule create -g <RG> --nsg-name <NSG> -n Allow-Grafana-3000 --priority 310 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes <trusted range> --source-port-ranges '*' --destination-address-prefixes 10.0.3.4/32 --destination-port-ranges 3000
+```
+
+Use the exact IP with `/32`, not the whole virtual network. Outbound traffic (to
+port 80 on the App VM) is allowed by Azure by default.
+
+### Step 7. Check
 
 ```powershell
-Get-Service Grafana,obs-prometheus,obs-agent | Select Name,Status,StartType
-Get-NetTCPConnection -State Listen -LocalPort 9443,3000,9090 | Select LocalAddress,LocalPort
-Invoke-WebRequest http://127.0.0.1:9090/-/ready -UseBasicParsing
-Get-Content C:\monitoring\runtime\prometheus-app-targets.json
+Get-Service obs-agent,obs-prometheus,Grafana | Select Name,Status,StartType
+Get-Content runtime\logs\obs-agent.log -Tail 20
+Get-Content runtime\prometheus-app-targets.json
+Get-ChildItem runtime\grafana-dashboards
 (Invoke-RestMethod http://127.0.0.1:9090/api/v1/targets).data.activeTargets |
   Select @{n='job';e={$_.labels.job}},scrapeUrl,health,lastError
 ```
@@ -421,81 +244,73 @@ Expected:
 
 | Check | Result |
 |---|---|
-| Services | `Grafana`, `obs-prometheus`, `obs-agent`: **Running**, **Automatic** |
-| Listening | `0.0.0.0:9443`, `:::3000`, `127.0.0.1:9090` |
-| `runtime\obs-agent.log` | `GET /services ... 200 OK` from `10.0.2.4` (the launcher polling) |
-| `prometheus-app-targets.json` | `10.0.2.4:8001`, `:8002`, `:8003`, refreshed every 15 s |
-| Prometheus targets | `up` for each **running** app, `down` for stopped apps |
+| Services | `obs-agent`, `obs-prometheus`, `Grafana`: **Running**, **Automatic** |
+| Agent log | No `Could not refresh targets/dashboards` lines |
+| `prometheus-app-targets.json` | One entry per app, `"10.0.2.4:80"` with `"__metrics_path__": "/<app>/metrics"`, no `grafana-dashboard` key |
+| `runtime\grafana-dashboards` | One `<app_id>.json` per app with a dashboard |
+| Prometheus targets | `up` for running apps, `down` (502) for stopped apps |
+| Grafana | Folder **Applications** with one dashboard per app; `/d/<app_id>` opens it |
 
-Reachability test from the Monitoring VM to the App VM:
+Reachability from the Monitoring VM:
 
 ```powershell
-Test-NetConnection 10.0.2.4 -Port 8090    # launcher, must be True
-Test-NetConnection 10.0.2.4 -Port 8003    # an app backend, True only while the app runs
+Invoke-WebRequest http://10.0.2.4/api/scrape-targets -UseBasicParsing | Select StatusCode
+Invoke-WebRequest http://10.0.2.4/wallet/metrics -UseBasicParsing | Select StatusCode   # 200 while the app runs
 ```
 
-### Monitoring VM files and logs
+### Files and logs
 
 | Path | What |
 |---|---|
-| `C:\monitoring\.env` | Settings and tokens (secret) |
-| `C:\monitoring\runtime\prometheus.yml` | Rendered Prometheus config (job `applications`, `file_sd`, refresh 5 s) |
-| `C:\monitoring\runtime\prometheus-app-targets.json` | Targets written by the agent |
-| `C:\monitoring\runtime\logs\obs-agent.log` | Agent log |
-| `C:\monitoring\runtime\logs\obs-prometheus.log` | Prometheus log |
-| `C:\monitoring\prom-data` | Prometheus data (30 days) |
+| `.env` | Settings and `AGENT_TOKEN` (secret) |
+| `runtime\prometheus.yml` | Rendered Prometheus config (job `applications`, `file_sd`, re-read every 5 s, `job` = `app_id`) |
+| `runtime\prometheus-app-targets.json` | Targets, written by the agent |
+| `runtime\grafana-dashboards\` | Dashboards, written by the agent. **The agent owns this folder:** any `.json` the launcher does not list is deleted |
+| `runtime\logs\obs-agent.log` | Agent log |
+| `runtime\logs\obs-prometheus.log` | Prometheus log |
+| `<GRAFANA_HOME>\data\log\grafana.log` | Grafana log (search `provisioning.dashboard` for dashboard errors) |
+| `prom-data\` | Prometheus data |
 
-To remove the `obs-agent` and `obs-prometheus` services:
+Remove the `obs-agent` and `obs-prometheus` services:
 `.venv\Scripts\python scripts\setup.py remove` (Grafana stays installed).
 
-## Port reference (Monitoring VM)
+## Agent API (port 9443)
 
-| Port | What | Reachable from |
-|---:|---|---|
-| `9443` | Monitoring agent | App VM only (step M5 + M6) |
-| `3000` | Grafana | App VM (step M5); add an NSG rule for trusted users to open it in a browser |
-| `9090` | Prometheus | This VM only (`127.0.0.1`) |
+| Endpoint | Auth | Does |
+|---|---|---|
+| `GET /health` | None | `{"status": "ok"}` |
+| `GET /services` | `Authorization: Bearer <AGENT_TOKEN>` | State of Prometheus and Grafana: `running`, `starting`, `stopping`, `stopped`, `missing`, `unknown` |
+| `POST /services/{prometheus\|grafana}/{start\|stop}` | `Authorization: Bearer <AGENT_TOKEN>` | Starts or stops the service |
 
-## Using it
+## Changing a dashboard
 
-Open `http://40.81.234.106/`:
-
-- **App cards:** Start, Stop, Open, and **Dashboard ↗**. **Refresh** only re-reads
-  the status: it does not restart anything. To restart an app, click Stop, then Start.
-- **Monitoring section:** agent online/offline, Prometheus and Grafana with Start
-  and Stop.
-
-Grafana links point to `http://10.0.3.4:3000`, so they open only from inside the
-Azure network (for example a browser on this VM).
-
-The buttons have no login. Anyone who can open the launcher can use them.
+Edit the app's dashboard JSON on the App VM. The agent picks it up on its next poll
+and Grafana reloads it within ~25 s. Edits saved in the Grafana UI are refused
+(`allowUiUpdates: false`): use **Save as / Copy JSON**, paste it into the file on the
+App VM, and keep `job="$job"` in every query.
 
 ## Adding a new app
 
-| # | What | Needed? |
+| # | What | Where |
 |---|---|---|
-| 1 | App folder `apps\<app>\`: backend with `/metrics` listening on `0.0.0.0`, frontend with `base` `/<app>/` and the `/api` proxy, `npm run build` | Yes |
-| 2 | Entry in `config.json` → `"applications"`, backend port in `8001-8025`, frontend port in `8501-8525` | Yes |
-| 3 | Block in `nginx.conf`, then reload nginx | Yes |
-| 4 | `apps\<app>\dashboard.json`, every query with `job="$job"` | Yes, for a dashboard |
-| 5 | Launcher UI | No: the card appears automatically |
-| 6 | Prometheus, agent, Grafana | No: found within 15 s, dashboard pushed within 10 s |
-| 7 | Azure NSG or Windows Firewall | No, while the backend port is in `8001-8025` |
+| 1 | Backend exposes `/metrics`, reachable at `http://<APP_VM_HOST>/<view_name>/metrics` through nginx | App VM |
+| 2 | Entry in `config.json` with `"prometheus": true` | App VM |
+| 3 | Dashboard file `<view_name>.json`, every query with `job="$job"`, data source uid `workspace-prometheus` | App VM |
+| 4 | Nothing | Monitoring VM: target within ~20 s, dashboard within ~25 s |
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| **agent: offline** | `10.0.3.4:9443` reachable? Monitoring VM NSG and firewall for `9443` (steps M5, M6); `obs-agent` running; same `AGENT_TOKEN` on both VMs |
-| Target **DOWN**, `context deadline exceeded` | App running? Backend on `0.0.0.0` (`Get-NetTCPConnection -LocalPort 80xx` on the App VM)? Steps 6, 8 and 9. Test from the Monitoring VM: `Test-NetConnection 10.0.2.4 -Port 80xx` |
-| Prometheus or Grafana **stopped** | On the Monitoring VM: `Get-Service obs-prometheus,Grafana`; logs in `C:\monitoring\runtime\logs` |
-| `setup.py` fails with `SERVICE_START_PENDING` | Prometheus is slow to start, not broken. See step M4 |
-| `setup.py`: *Grafana rejected GRAFANA_ADMIN_USER / PASSWORD* | Set the real admin password in `C:\monitoring\.env` |
-| Grafana **Dashboard not found** | `GRAFANA_TOKEN` set and launcher restarted? Warning shown on the app card |
-| Dashboard rejected | Every query in `dashboard.json` must contain `job="$job"` |
-| `/<app>/` returns 502 | The app is stopped: start it from the launcher |
-| App missing from the launcher | Its block must be inside `"applications"` in `config.json`, and the file must be saved and valid JSON |
-
-Logs: `C:\applauncher\runtime\logs\launcher.log` and `launcher.log.err`. They are
-overwritten each time the launcher is started with the commands in this guide.
-Monitoring VM logs: `C:\monitoring\runtime\logs\obs-agent.log` and `obs-prometheus.log`.
+| Agent log: `Could not refresh targets/dashboards … ConnectError` | App VM reachable on port 80? `MANAGER_URL` / `APP_VM_HOST` / `MANAGER_PORT` correct? Launcher running? |
+| Agent log: `… 404` | Wrong path: set `MANAGER_URL` if the launcher is behind a prefix (e.g. `/AppLauncher`) |
+| Agent log: `… invalid scrape-target list` | The launcher returned something that is not the expected list; nothing is updated until it is fixed |
+| Target **down**, `502 Bad Gateway` | The app is stopped: start it from the launcher |
+| Target **down**, `404` or HTML | nginx does not route `/<view_name>/metrics` to the backend's `/metrics` |
+| Target **down**, `context deadline exceeded` | Port 80 on the App VM not reachable from the Monitoring VM (NSG / firewall) |
+| Launcher: **agent: offline** | Port 9443 open from the App VM (step 6)? `obs-agent` running? Same `AGENT_TOKEN` on both VMs? |
+| Launcher: *Dashboard upload failed (400) … provisioned dashboard* | The launcher still pushes dashboards: remove the push (App VM item 6). Grafana itself is fine |
+| Grafana: **Dashboard not found** at `/d/<app_id>` | Is `runtime\grafana-dashboards\<app_id>.json` there? Errors in `grafana.log` (`provisioning.dashboard`)? `view_name` different from the app id? |
+| Dashboard panels **No data** | App running and target `up`? Queries use `job="$job"`? Data source uid `workspace-prometheus`? |
+| `grafana.log`: `deprecatedInternalID … already in use` | A dashboard uid changed under the same file name. Delete the file and let the agent rewrite it, or restart Grafana |
+| Old copies of the dashboards in other folders | Left over from the old push design: delete them in Grafana |
