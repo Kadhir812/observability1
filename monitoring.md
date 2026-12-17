@@ -19,7 +19,7 @@ The **App Launcher** ([launcher/app_launcher.py](./launcher/app_launcher.py)) is
 Browser ──80──> nginx ──> App Launcher :8090   (UI, start/stop apps, monitoring)
                      └──> /<app>/ ──> app frontend :85xx ──> app backend :80xx
 
-Monitoring VM agent ──8090──> App Launcher /api/scrape-targets   (which apps to scrape)
+Monitoring VM agent ──80────> nginx ──> App Launcher /api/scrape-targets   (which apps to scrape, no token)
 Prometheus          ──80xx──> app backend /metrics               (the metrics)
 App Launcher        ──9443──> Monitoring VM agent                (start/stop Prometheus, Grafana)
 App Launcher        ──3000──> Grafana API                        (push dashboards)
@@ -76,7 +76,7 @@ file, [launcher/app_launcher.py](./launcher/app_launcher.py), with the old
 3. **Grafana dashboards:** every 10 seconds, pushes new or changed `apps\<app>\dashboard.json` to Grafana.
 4. **API, status and applications:** `/api/status`, `/api/applications`, `/api/applications/<app>/start` and `/stop`.
 5. **API, monitoring:**
-   - `GET /api/scrape-targets`: called by the agent, needs `AGENT_TOKEN`.
+   - `GET /api/scrape-targets`: polled by the agent every 15 s through nginx on port 80. Open, no token.
    - `GET /api/monitoring`: agent, Prometheus and Grafana state.
    - `POST /api/monitoring/<prometheus|grafana>/<start|stop>`.
    - `POST /api/dashboards/sync`: push pending dashboards now.
@@ -95,7 +95,7 @@ After changing the UI in `launcher\src`, rebuild it with `npm run build` in `lau
 ```ini
 APP_VM_HOST=10.0.2.4
 MONITORING_VM_HOST=10.0.3.4
-MANAGER_PORT=8090        # the agent calls the App Launcher on this port
+MANAGER_PORT=8090        # the App Launcher listens here (nginx on 80 proxies to it)
 ```
 
 `MANAGER_TOKEN`, `AGENT_TOKEN` and `POSTGRES_APP_PASSWORD` were already
@@ -260,7 +260,7 @@ match this machine:
 ```ini
 APP_VM_HOST=10.0.2.4
 MONITORING_VM_HOST=10.0.3.4
-MANAGER_PORT=8090
+MANAGER_PORT=80          # the agent polls the launcher through the App VM's nginx
 AGENT_PORT=9443
 PROMETHEUS_PORT=9090
 GRAFANA_PORT=3000
@@ -279,8 +279,10 @@ GRAFANA_ADMIN_PASSWORD=<real Grafana admin password>
 AGENT_TOKEN=<same as the App VM>
 ```
 
-- `AGENT_TOKEN` **must** be the same on both VMs. If it differs, the agent cannot
-  read `/api/scrape-targets` and the launcher shows **agent: offline**.
+- `AGENT_TOKEN` **must** be the same on both VMs. If it differs, the launcher
+  cannot call the agent (`/services`) and shows **agent: offline**. Polling
+  `/api/scrape-targets` does not use a token.
+- `MANAGER_PORT` is `80` here (nginx on the App VM), not the launcher's own `8090`.
 - `GRAFANA_ADMIN_PASSWORD` must be Grafana's real admin password. The default
   `admin` / `admin` had been changed at the first login.
 - Use forward slashes in paths.

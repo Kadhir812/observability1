@@ -31,9 +31,10 @@ TARGETS_FILE = env.RUNTIME_DIR / "prometheus-app-targets.json"
 DASHBOARDS_DIR = env.RUNTIME_DIR / "grafana-dashboards"
 DASHBOARD_KEY = "grafana-dashboard"
 # Base URL of the App Launcher; the agent GETs <MANAGER_URL>/api/scrape-targets.
+# Default: the App VM's nginx on port 80, which proxies / to the launcher.
 # Set MANAGER_URL when it sits behind a path, e.g. http://20.41.220.186/AppLauncher
 MANAGER_URL = env.get("MANAGER_URL", "").rstrip("/") or (
-    f"http://{env.get('APP_VM_HOST')}:{env.get_int('MANAGER_PORT', 8000)}"
+    f"http://{env.get('APP_VM_HOST')}:{env.get_int('MANAGER_PORT', 80)}"
 )
 # Targets sent as "host:<view_name>" are scraped through the App VM's nginx: http://host:<port>/<view_name>/metrics
 APP_HTTP_PORT = env.get_int("APP_HTTP_PORT", 80)
@@ -147,7 +148,7 @@ def split_config(groups) -> tuple[list[dict], dict[str, dict]]:
 
 
 async def poll_scrape_targets_once() -> None:
-    # /api/scrape-targets is open on the Manager: no token is sent.
+    # /api/scrape-targets is open on the Manager (through nginx :80): no token is sent.
     async with httpx.AsyncClient(base_url=MANAGER_URL + "/", timeout=10) as client:
         response = await client.get("api/scrape-targets")  # relative: keeps any path in MANAGER_URL
     response.raise_for_status()
