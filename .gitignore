@@ -1,0 +1,21 @@
+# Secrets and local settings (.env.example is the committed template)
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Generated at runtime: rendered configs, agent output, logs
+runtime/
+
+# Prometheus data (large, machine-specific)
+prom-data/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

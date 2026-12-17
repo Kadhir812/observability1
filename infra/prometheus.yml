@@ -1,0 +1,17 @@
+# Rendered into runtime/prometheus.yml by `setup.py monitoring`.
+
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: applications
+    file_sd_configs:
+      - files:
+          - "{{APP_TARGETS_FILE}}"
+        refresh_interval: 5s
+    relabel_configs:
+      - source_labels: [app_id]
+        target_label: job
+
+

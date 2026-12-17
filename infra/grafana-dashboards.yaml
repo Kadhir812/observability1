@@ -1,0 +1,14 @@
+# Rendered into <GRAFANA_HOME>/conf/provisioning/dashboards/obs-apps.yaml by `setup.py monitoring`.
+# The agent writes one app-<app_id>.json per app into DASHBOARDS_DIR; edit dashboard.json on the App VM, not in the UI.
+apiVersion: 1
+providers:
+  - name: obs-apps
+    orgId: 1
+    folder: Applications
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 10
+    options:
+      path: "{{DASHBOARDS_DIR}}"
+      foldersFromFilesStructure: false

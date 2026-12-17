@@ -1,0 +1,10 @@
+# Rendered into <GRAFANA_HOME>/conf/provisioning/datasources/obs-prometheus.yaml by `setup.py monitoring`.
+apiVersion: 1
+datasources:
+  - name: Workspace Prometheus
+    uid: workspace-prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:{{PROMETHEUS_PORT}}
+    isDefault: true
+    editable: false
